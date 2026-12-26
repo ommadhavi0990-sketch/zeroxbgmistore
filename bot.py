@@ -11,9 +11,9 @@ load_dotenv()
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-SOURCE_CHANNEL = os.environ["SOURCE_CHANNEL"]
-TARGET_CHANNEL = os.environ["TARGET_CHANNEL"]
-YOUR_DM = os.environ["YOUR_DM"].strip()
+SOURCE_CHANNEL = os.getenv("SOURCE_CHANNEL", "https://t.me/+K87ncm34sHZjNDY1").strip()
+TARGET_CHANNEL = os.getenv("TARGET_CHANNEL", "https://t.me/+eHRE-gN9z9czNWNl").strip()
+YOUR_DM = os.getenv("YOUR_DM", "@ONExZEROXX").strip()
 ADD_FIXED_PRICE = int(os.getenv("ADD_FIXED_PRICE", "300"))
 ADD_PERCENT_PRICE = float(os.getenv("ADD_PERCENT_PRICE", "0"))
 
@@ -70,10 +70,13 @@ def modify_caption(text: str) -> str:
     return text
 
 
-async def resolve_source_channel(source: str):
+target_entity = None
+
+
+async def resolve_channel(channel_ref: str):
     """Public username/ID ya private invite link (t.me/+...) ko channel entity me convert kare."""
-    source = source.strip()
-    invite_match = re.match(r"^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)$", source)
+    channel_ref = channel_ref.strip()
+    invite_match = re.match(r"^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)$", channel_ref)
     if invite_match:
         invite_hash = invite_match.group(1)
         info = await client(CheckChatInviteRequest(invite_hash))
@@ -87,10 +90,10 @@ async def resolve_source_channel(source: str):
             return info.chat
 
     # Numeric ID support (e.g., -1001234567890)
-    if re.fullmatch(r"-?\d+", source):
-        return await client.get_entity(int(source))
+    if re.fullmatch(r"-?\d+", channel_ref):
+        return await client.get_entity(int(channel_ref))
 
-    return await client.get_entity(source)
+    return await client.get_entity(channel_ref)
 
 
 async def handle_album(event):
@@ -104,7 +107,7 @@ async def handle_album(event):
     files = [m.media for m in messages if m.media]
 
     if files:
-        await client.send_file(TARGET_CHANNEL, files, caption=new_caption)
+        await client.send_file(target_entity, files, caption=new_caption)
         print(f"Album reposted ({len(files)} items).")
 
 
@@ -122,9 +125,9 @@ async def handle_message(event):
     new_text = modify_caption(event.raw_text)
 
     if event.media:
-        await client.send_file(TARGET_CHANNEL, event.media, caption=new_text)
+        await client.send_file(target_entity, event.media, caption=new_text)
     elif new_text.strip():
-        await client.send_message(TARGET_CHANNEL, new_text)
+        await client.send_message(target_entity, new_text)
     else:
         return
 
@@ -132,11 +135,14 @@ async def handle_message(event):
 
 
 async def run():
-    source_entity = await resolve_source_channel(SOURCE_CHANNEL)
+    global target_entity
+    source_entity = await resolve_channel(SOURCE_CHANNEL)
+    target_entity = await resolve_channel(TARGET_CHANNEL)
     source_title = getattr(source_entity, "title", SOURCE_CHANNEL)
+    target_title = getattr(target_entity, "title", TARGET_CHANNEL)
     client.add_event_handler(handle_album, events.Album(chats=source_entity))
     client.add_event_handler(handle_message, events.NewMessage(chats=source_entity))
-    print(f"Monitoring '{source_title}' -> {TARGET_CHANNEL} (stickers skipped)")
+    print(f"Monitoring '{source_title}' -> '{target_title}' (stickers skipped, +₹{ADD_FIXED_PRICE})")
     await client.run_until_disconnected()
 
 
