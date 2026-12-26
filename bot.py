@@ -3,6 +3,7 @@ import re
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.errors import UserAlreadyParticipantError
+from telethon.sessions import StringSession
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import ChatInviteAlready, DocumentAttributeSticker
 
@@ -19,7 +20,9 @@ ADD_PERCENT_PRICE = float(os.getenv("ADD_PERCENT_PRICE", "0"))
 if not YOUR_DM.startswith("@"):
     YOUR_DM = f"@{YOUR_DM}"
 
-client = TelegramClient("bgmi_auto_poster", API_ID, API_HASH)
+SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
+session = StringSession(SESSION_STRING) if SESSION_STRING else "bgmi_auto_poster"
+client = TelegramClient(session, API_ID, API_HASH)
 
 
 def is_sticker(message) -> bool:
