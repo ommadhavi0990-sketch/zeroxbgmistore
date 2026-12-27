@@ -263,13 +263,10 @@ async def post(files, caption):
     """Media hamesha caption ke saath bheje; bina caption ke kabhi nahi."""
     count = len(files) if isinstance(files, list) else 1
     for text, needs_details in caption_options(caption):
-        if count > 10:  # Telegram ek album me 10 hi leta hai; har album par caption
-            captions = [""] * count
-            captions[0] = text
-            for i in range(10, count, 10):
-                captions[i] = f"👑 ZERO X BGMI STORE (more photos {i // 10 + 1})"
-        else:
-            captions = text
+        # Telegram ek album me 10 hi photo leta hai; har album par poora caption
+        captions = text
+        if count > 10:
+            captions = [text if i % 10 == 0 else "" for i in range(count)]
         try:
             sent = await client.send_file(target_entity, files, caption=captions, parse_mode="html")
         except MediaCaptionTooLongError:
@@ -393,6 +390,26 @@ async def save_state(message, state):
     return message
 
 
+async def repair_parts(mine):
+    """Purani "(more photos N)" wali posts par pehle album ka poora caption lagao."""
+    broken = "(more photos "
+    by_id = {m.id: m for m in mine}
+    for m in sorted(mine, key=lambda m: m.id):
+        if broken not in (m.raw_text or ""):
+            continue
+        head = next(
+            (by_id[i] for i in range(m.id - 1, m.id - 41, -1)
+             if i in by_id and by_id[i].media and by_id[i].raw_text and broken not in by_id[i].raw_text),
+            None,
+        )
+        if head:
+            await client.edit_message(
+                target_entity, m.id, head.raw_text, formatting_entities=head.entities, link_preview=False
+            )
+            print(f"Message {m.id} par poora caption lagaya.", flush=True)
+            await asyncio.sleep(3)
+
+
 async def sync(source_entity, record, state):
     """Aapke channel me jo nahi hai wo bhejo; dost ne edit kiya ho to caption update karo."""
     groups = group_posts(await client.get_messages(source_entity, limit=300))
@@ -405,6 +422,7 @@ async def sync(source_entity, record, state):
     ]
     mine = await client.get_messages(target_entity, limit=500)  # asli record: aapka channel
     my_ids = {m.id for m in mine}
+    await repair_parts(mine)
 
     last_seen = max((v[2] for v in state["posts"].values()), default=0)
     latest = groups[-LATEST_COUNT:]
@@ -435,11 +453,21 @@ async def sync(source_entity, record, state):
             print(f"Post {group[0].id} bhej diya.", flush=True)
             await asyncio.sleep(3)  # Telegram flood limit se bacho
         elif not saved or saved[1] != signature:
+            head = next((m for m in mine if m.id == target_id), None)
+            others = [
+                m.id for m in mine
+                if head and head.raw_text and media_id(m) and m.raw_text == head.raw_text
+                and 0 < m.id - target_id < len(files)
+            ]
             for text, needs_details in caption_options(caption):
                 try:
-                    await client.edit_message(
-                        target_entity, target_id, text, parse_mode="html", link_preview=False
-                    )
+                    for message_id in [target_id] + others:
+                        try:
+                            await client.edit_message(
+                                target_entity, message_id, text, parse_mode="html", link_preview=False
+                            )
+                        except MessageNotModifiedError:
+                            pass
                     print(f"Post {group[0].id} ka caption update kiya.", flush=True)
                 except MessageNotModifiedError:
                     pass
