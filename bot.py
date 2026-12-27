@@ -1,11 +1,14 @@
+import asyncio
+import hashlib
+import json
 import os
 import re
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
-from telethon.errors import UserAlreadyParticipantError
+from telethon.errors import MediaCaptionTooLongError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
-from telethon.tl.types import ChatInviteAlready, DocumentAttributeSticker
+from telethon.tl.types import ChatInviteAlready, DocumentAttributeSticker, MessageMediaWebPage
 
 load_dotenv()
 
@@ -14,6 +17,8 @@ API_HASH = os.environ["API_HASH"]
 SOURCE_CHANNEL = os.getenv("SOURCE_CHANNEL", "https://t.me/+K87ncm34sHZjNDY1").strip()
 TARGET_CHANNEL = os.getenv("TARGET_CHANNEL", "https://t.me/+eHRE-gN9z9czNWNl").strip()
 YOUR_DM = os.getenv("YOUR_DM", "@ONExZEROXX").strip()
+MY_CHANNEL = os.getenv("MY_CHANNEL", "").strip() or TARGET_CHANNEL
+PROOF_CHANNEL = os.getenv("PROOF_CHANNEL", "").strip()
 ADD_FIXED_PRICE = int(os.getenv("ADD_FIXED_PRICE", "300"))
 ADD_PERCENT_PRICE = float(os.getenv("ADD_PERCENT_PRICE", "0"))
 
@@ -49,25 +54,61 @@ def update_price(match: re.Match) -> str:
     return f"{prefix}{new_price}{suffix}"
 
 
+LINK_OR_HANDLE = re.compile(
+    r"(?i)(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com)/\S+|@[A-Za-z0-9_]{4,32}"
+)
+# "PROOF CHANNEL 👇", "DM HERE:" jaisi heading lines
+FOOTER_LABEL = re.compile(
+    r"(?i)^\W*(?:(?:my|our|join)\s+)?(?:proofs?|channel|main\s+channel|dm|contact|owner)\b"
+    r"(?:\s+(?:channel|link|here|me|us|now|to\s+buy|for\s+buy))*\W*$"
+)
+# (?<![A-Za-z]) : "Cars 5" ko "Rs 5" na samjhe. Aakhri lookahead: "5.5k" ko na chhede.
+PRICE = re.compile(
+    r"(?i)((?<![A-Za-z])(?:(?:price|rate|amt|amount)\s*[:\-]?\s*₹?|₹|rs\.?\s*[:\-]?|inr\s*[:\-]?)\s*)"
+    r"(\d[\d,]*)(?![\d,]|\.\d|\s*k\b)(\s*/-)?"
+)
+
+# A-Z, a-z, 0-9 ko bold sans (premium look) me badle
+BOLD = str.maketrans(
+    {chr(start + i): chr(target + i)
+     for start, target, count in ((65, 0x1D5D4, 26), (97, 0x1D5EE, 26), (48, 0x1D7EC, 10))
+     for i in range(count)}
+)
+LINE = "━━━━━━━━━━━━━━━━"
+
+
+def footer() -> str:
+    parts = [LINE, f"📢 {'CHANNEL'.translate(BOLD)} ➜ {MY_CHANNEL}"]
+    if PROOF_CHANNEL:
+        parts.append(f"✅ {'PROOFS'.translate(BOLD)} ➜ {PROOF_CHANNEL}")
+    parts.append(f"📩 {'DM TO BUY'.translate(BOLD)} ➜ {YOUR_DM}")
+    parts.append(LINE)
+    return "\n".join(parts)
+
+
 def modify_caption(text: str) -> str:
-    if not text:
+    if not text or not text.strip():
         return ""
 
-    # 1. Purane @username aur t.me/ links ko apne DM se replace karo
-    text = re.sub(r"@[A-Za-z0-9_]{4,32}", YOUR_DM, text)
-    text = re.sub(
-        r"(https?://)?t\.me/[A-Za-z0-9_]+",
-        f"https://t.me/{YOUR_DM.lstrip('@')}",
-        text,
-    )
+    body = []
+    for line in text.splitlines():
+        if FOOTER_LABEL.match(line.strip()):
+            continue
+        if LINK_OR_HANDLE.search(line):
+            # Dost ke link/DM wali line hatao, par price ho to price bacha lo
+            if not PRICE.search(line):
+                continue
+            line = LINK_OR_HANDLE.sub("", line)
+        line = PRICE.sub(update_price, line).translate(BOLD)
+        if line.strip() or (body and body[-1].strip()):
+            body.append(line.rstrip())
 
-    # 2. Price badhao (e.g., PRICE - ₹5499 INR ONLY, ₹5,499, Rs. 5499, Price: 5000/-)
-    price_pattern = re.compile(
-        r"(?i)((?:price|rate|amt|amount)\s*[:\-]?\s*₹?\s*|₹\s*|rs\.?\s*[:\-]?\s*|inr\s*[:\-]?\s*)(\d[\d,]*)(\s*/-)?"
-    )
-    text = price_pattern.sub(update_price, text)
+    body_text = "\n".join(body).strip()
+    if not body_text:
+        return footer()
 
-    return text
+    header = f"👑 {'ZERO X BGMI STORE'.translate(BOLD)} 👑"
+    return f"{header}\n{LINE}\n{body_text}\n\n{footer()}"
 
 
 target_entity = None
@@ -96,54 +137,122 @@ async def resolve_channel(channel_ref: str):
     return await client.get_entity(channel_ref)
 
 
-async def handle_album(event):
-    """Multiple screenshots/videos ek saath aane par album repost kare."""
-    messages = [m for m in event.messages if not is_sticker(m)]
-    if not messages:
-        return
+LATEST_COUNT = 10          # shuru me aur har check par latest kitne post dekhne hain
+CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota hai
+STATE_TAG = "#BGMI_STATE"  # Saved Messages me record; isse delete mat karna
 
-    raw_text = next((m.raw_text for m in messages if m.raw_text), "")
-    new_caption = modify_caption(raw_text)
-    files = [m.media for m in messages if m.media]
+
+async def post(files, caption):
+    """Media + caption bheje; caption limit se lamba ho to alag message me."""
+    try:
+        await client.send_file(target_entity, files, caption=caption, parse_mode=None)
+    except MediaCaptionTooLongError:
+        sent = await client.send_file(target_entity, files)
+        first = sent[0] if isinstance(sent, list) else sent
+        await client.send_message(
+            target_entity, caption, reply_to=first, parse_mode=None, link_preview=False
+        )
+
+
+def group_posts(messages):
+    """Album ki saari photos ko ek post banao. Order: purana -> naya."""
+    groups = {}
+    for m in sorted(messages, key=lambda m: m.id):
+        if getattr(m, "action", None) or is_sticker(m):
+            continue
+        groups.setdefault(m.grouped_id or f"single-{m.id}", []).append(m)
+    return list(groups.values())
+
+
+def prepare(group):
+    """Post se (files, caption, fingerprint) banao; bhejne layak kuch na ho to None."""
+    files = [m.media for m in group if m.media and not isinstance(m.media, MessageMediaWebPage)]
+    raw = "\n".join(m.raw_text for m in group if m.raw_text)
+    caption = modify_caption(raw)
 
     if files:
-        await client.send_file(target_entity, files, caption=new_caption)
-        print(f"Album reposted ({len(files)} items).")
+        caption = caption or footer()  # links har post par aayein
+    elif not caption or caption == footer():
+        return None  # khali ya sirf promo link wala message
+
+    media_ids = []
+    for f in files:
+        item = getattr(f, "photo", None) or getattr(f, "document", None)
+        media_ids.append(str(getattr(item, "id", "")))
+    key = " ".join(raw.split()).lower() + "|" + ",".join(sorted(media_ids))
+    return files, caption, hashlib.md5(key.encode()).hexdigest()[:10]
 
 
-async def handle_message(event):
-    """Single message, photo, ya video repost kare (stickers skip honge)."""
-    # Albums ko handle_album handle karega
-    if event.grouped_id is not None:
-        return
+async def load_state():
+    async for m in client.iter_messages("me", search=STATE_TAG, limit=1):
+        return m, json.loads(m.raw_text.split("\n", 1)[1])
+    return None, {"ids": [], "hashes": []}
 
-    # Sticker bilkul ignore karo
-    if is_sticker(event.message):
-        print("Sticker skipped.")
-        return
 
-    new_text = modify_caption(event.raw_text)
+async def save_state(message, state):
+    state["ids"] = sorted(set(state["ids"]))[-150:]
+    state["hashes"] = state["hashes"][-150:]
+    text = STATE_TAG + "\n" + json.dumps(state, separators=(",", ":"))
+    if message is None:
+        return await client.send_message("me", text, parse_mode=None)
+    if message.raw_text != text:
+        return await message.edit(text, parse_mode=None)
+    return message
 
-    if event.media:
-        await client.send_file(target_entity, event.media, caption=new_text)
-    elif new_text.strip():
-        await client.send_message(target_entity, new_text)
-    else:
-        return
 
-    print("Naya post aapke channel par upload ho gaya!")
+async def sync(source_entity, record, state):
+    """Jo post abhi tak nahi gaye, unhe purane se naye order me bhejo."""
+    groups = group_posts(await client.get_messages(source_entity, limit=100))
+    last_seen = max(state["ids"], default=0)
+    latest = groups[-LATEST_COUNT:]
+    missed = [g for g in groups[:-LATEST_COUNT] if last_seen and g[0].id > last_seen]
+
+    for group in missed + latest:
+        ids = [m.id for m in group]
+        if set(ids) & set(state["ids"]):
+            continue
+        ready = prepare(group)
+        if ready:
+            files, caption, fingerprint = ready
+            if fingerprint not in state["hashes"]:
+                if files:
+                    await post(files if len(files) > 1 else files[0], caption)
+                else:
+                    await client.send_message(
+                        target_entity, caption, parse_mode=None, link_preview=False
+                    )
+                state["hashes"].append(fingerprint)
+                print(f"Post {ids[0]} bhej diya.", flush=True)
+                await asyncio.sleep(3)  # Telegram flood limit se bacho
+        state["ids"].extend(ids)
+        record = await save_state(record, state)
+    return record
 
 
 async def run():
     global target_entity
     source_entity = await resolve_channel(SOURCE_CHANNEL)
     target_entity = await resolve_channel(TARGET_CHANNEL)
-    source_title = getattr(source_entity, "title", SOURCE_CHANNEL)
-    target_title = getattr(target_entity, "title", TARGET_CHANNEL)
-    client.add_event_handler(handle_album, events.Album(chats=source_entity))
-    client.add_event_handler(handle_message, events.NewMessage(chats=source_entity))
-    print(f"Monitoring '{source_title}' -> '{target_title}' (stickers skipped, +₹{ADD_FIXED_PRICE})")
-    await client.run_until_disconnected()
+    wake = asyncio.Event()
+
+    async def on_new(event):
+        wake.set()
+
+    client.add_event_handler(on_new, events.NewMessage(chats=source_entity))
+    record, state = await load_state()
+    print("Bot chalu hai.", flush=True)
+
+    while client.is_connected():
+        wake.clear()
+        try:
+            record = await sync(source_entity, record, state)
+        except Exception as error:  # agle check me dobara koshish
+            print(f"Error: {type(error).__name__}: {error}", flush=True)
+        try:
+            await asyncio.wait_for(wake.wait(), CHECK_EVERY)
+            await asyncio.sleep(5)  # album ki saari photos aane do
+        except asyncio.TimeoutError:
+            pass
 
 
 def main():
