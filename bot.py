@@ -195,6 +195,8 @@ async def resolve_channel(channel_ref: str):
 
 LATEST_COUNT = 10          # shuru me aur har check par latest kitne post dekhne hain
 SETTLE_SECONDS = 180       # aakhri edit ke itni der baad hi post hoga
+OLD_EVERY = 20 * 60        # har 20 minute me 1 purani ID = ghante me 3
+HISTORY_LIMIT = 3000       # itne purane messages tak dhoondo
 CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota hai
 STATE_TAG = "#BGMI_STATE_V3"  # Saved Messages me record; isse delete mat karna
 
@@ -280,7 +282,8 @@ async def load_state():
 
 
 async def save_state(message, state):
-    state["posts"] = dict(sorted(state["posts"].items(), key=lambda item: item[1][2])[-60:])
+    state["posts"] = dict(sorted(state["posts"].items(), key=lambda item: item[1][2])[-30:])
+    state["done"] = state.get("done", [])[-250:]
     text = STATE_TAG + "\n" + json.dumps(state, separators=(",", ":"))
     if message is None:
         return await client.send_message("me", text, parse_mode=None)
@@ -336,6 +339,44 @@ async def sync(source_entity, record, state):
     return record
 
 
+async def send_old(source_entity, record, state):
+    """Purani ID jo aapke channel par nahi hai, har OLD_EVERY me ek bhejo."""
+    now = datetime.now(timezone.utc).timestamp()
+    if now - state.get("last_old", 0) < OLD_EVERY - 30:
+        return record
+
+    history = await client.get_messages(source_entity, limit=HISTORY_LIMIT)
+    groups = group_posts(history)
+
+    # SOLD reply ya SOLD post me wahi photo ho to wo ID mat bhejo
+    sold = [g for g in groups if is_skip_post(text_of(g))]
+    sold_ids = {getattr(m, "reply_to_msg_id", None) for g in sold for m in g}
+    sold_photos = {media_id(m) for g in sold for m in g} - {""}
+
+    mine = await client.get_messages(target_entity, limit=HISTORY_LIMIT)
+    my_photos = {media_id(m) for m in mine} - {""}
+    done = set(state.get("done", []))
+
+    valid = [g for g in groups if prepare(g)]
+    for group in reversed(valid[:-LATEST_COUNT]):  # naye wale pehle
+        ids = {m.id for m in group}
+        photos = {media_id(m) for m in group} - {""}
+        if ids & (done | sold_ids) or photos & (my_photos | sold_photos):
+            continue
+        if still_editing(group):
+            continue
+        files, caption = prepare(group)
+        await post(files if len(files) > 1 else files[0], caption)
+        state.setdefault("done", []).append(group[0].id)
+        state["last_old"] = int(now)
+        print(f"Purani post {group[0].id} bhej di.", flush=True)
+        return await save_state(record, state)
+
+    state["last_old"] = int(now)
+    print("Koi purani ID baaki nahi hai.", flush=True)
+    return await save_state(record, state)
+
+
 async def run():
     global target_entity
     source_entity = await resolve_channel(SOURCE_CHANNEL)
@@ -353,6 +394,7 @@ async def run():
         wake.clear()
         try:
             record = await sync(source_entity, record, state)
+            record = await send_old(source_entity, record, state)
         except Exception as error:  # agle check me dobara koshish
             print(f"Error: {type(error).__name__}: {error}", flush=True)
         try:
