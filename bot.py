@@ -213,29 +213,50 @@ CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota ha
 STATE_TAG = "#BGMI_STATE_V3"  # Saved Messages me record; isse delete mat karna
 
 
+DETAILS_TAG = "📋 ID DETAILS"
+
+
 def caption_options(caption):
-    """Poora caption (bold, phir bina bold). Dono lambe hon to chhota caption; poora text reply me jata hai."""
+    """Poora caption (bold, phir bina bold). Dono lambe hon to details reply me jati hain."""
     yield caption, False
     plain = unicodedata.normalize("NFKC", caption)
     yield plain, False
-    note = "👇 Poori details neeche reply me"
     block = re.search(r"<blockquote>(.*?)</blockquote>", plain, re.S)
     if block and "href=" not in block.group(1):
-        yield plain[: block.start()] + note + plain[block.end():], True
-    yield f"👑 <b>ZERO X BGMI STORE</b> 👑\n{note}\n{footer()}", True
+        yield plain[: block.start()] + "👇 Poori details neeche reply me" + plain[block.end():], True
 
 
-async def send_details(first_id, caption):
-    """Poora caption usi post ke reply me; pehle se ho to update."""
-    text = unicodedata.normalize("NFKC", caption)
-    for m in await client.get_messages(target_entity, limit=50, min_id=first_id):
-        if m.reply_to_msg_id == first_id and not m.media:
+def detail_parts(caption):
+    """Details ko Telegram message limit (4096) ke andar tukdo me baante, kuch chhode bina."""
+    block = re.search(r"<blockquote>(.*?)</blockquote>", unicodedata.normalize("NFKC", caption), re.S)
+    parts, current = [], ""
+    for line in html.unescape(block.group(1)).split("\n"):
+        for piece in (line[i : i + 1800] for i in range(0, len(line), 1800)):
+            if current and len((current + piece).encode("utf-16-le")) // 2 > 3600:
+                parts.append(current.rstrip("\n"))
+                current = ""
+            current += piece + "\n"
+    parts.append(current.rstrip("\n"))
+    return [f"{DETAILS_TAG}\n{html.escape(part, quote=False)}" for part in parts]
+
+
+async def send_details(first_id, parts):
+    """Details usi post ke reply me; purane reply update karo, faaltu hata do."""
+    found = await client.get_messages(target_entity, limit=100, min_id=first_id)
+    old = sorted(
+        (m for m in found if m.reply_to_msg_id == first_id and (m.raw_text or "").startswith(DETAILS_TAG)),
+        key=lambda m: m.id,
+    )
+    for index, text in enumerate(parts):
+        if index < len(old):
             try:
-                await client.edit_message(target_entity, m.id, text, parse_mode="html", link_preview=False)
+                await client.edit_message(target_entity, old[index].id, text, parse_mode="html", link_preview=False)
             except MessageNotModifiedError:
                 pass
-            return
-    await client.send_message(target_entity, text, reply_to=first_id, parse_mode="html", link_preview=False)
+        else:
+            await client.send_message(target_entity, text, reply_to=first_id, parse_mode="html", link_preview=False)
+    if old[len(parts):]:
+        await client.delete_messages(target_entity, [m.id for m in old[len(parts):]])
 
 
 async def post(files, caption):
@@ -255,7 +276,7 @@ async def post(files, caption):
             continue
         first = sent[0] if isinstance(sent, list) else sent
         if needs_details:
-            await send_details(first.id, caption)
+            await send_details(first.id, detail_parts(caption))
         return first
     raise ValueError("Caption bahut lamba hai, post nahi bheji")
 
@@ -424,8 +445,7 @@ async def sync(source_entity, record, state):
                     pass
                 except MediaCaptionTooLongError:
                     continue
-                if needs_details:
-                    await send_details(target_id, caption)
+                await send_details(target_id, detail_parts(caption) if needs_details else [])
                 break
 
         state["posts"][photos[0]] = [target_id, signature, group[0].id]
