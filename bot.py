@@ -264,11 +264,24 @@ def still_editing(group) -> bool:
     return (datetime.now(timezone.utc) - max(times)).total_seconds() < SETTLE_SECONDS
 
 
+# ID/account wali post me in me se kuch hota hai
+ACCOUNT_WORDS = re.compile(
+    r"(?i)\b(?:level|lvl|mythics?|skins?|x[\s-]?suits?|glacier|upgradable|outfits?|inventory|achievements?|"
+    r"conqueror|account|id\s*details?|royal\s*pass)\b"
+)
+
+
+def is_uc_sale(raw: str) -> bool:
+    """Sirf UC bechne wali post (ID nahi)."""
+    plain = " ".join(clean_lines(raw)).lower().translate(SMALL_CAPS)
+    return bool(re.search(r"\b(?:\d+\s*)?uc\b", plain)) and not ACCOUNT_WORDS.search(plain)
+
+
 def prepare(group):
     """(files, caption) lautaye. Sold ya adhoora (bina photo/price) post ho to None."""
     raw = text_of(group)
     files = [m.media for m in group if media_id(m)]
-    if not files or is_skip_post(raw):
+    if not files or is_skip_post(raw) or is_uc_sale(raw):
         return None
     if not PRICE.search(unicodedata.normalize("NFKC", raw)):
         return None
