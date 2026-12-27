@@ -1,1 +1,47 @@
 
+name: Run BGMI Reposter Bot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 */5 * * *'
+
+concurrency:
+  group: bgmi-reposter-bot
+  cancel-in-progress: true
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot (4h 50m cycle)
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          SOURCE_CHANNEL: ${{ secrets.SOURCE_CHANNEL || 'https://t.me/+K87ncm34sHZjNDY1' }}
+          TARGET_CHANNEL: ${{ secrets.TARGET_CHANNEL || 'https://t.me/+eHRE-gN9z9czNWNl' }}
+          YOUR_DM: ${{ secrets.YOUR_DM || '@ONExZEROXX' }}
+          ADD_FIXED_PRICE: ${{ secrets.ADD_FIXED_PRICE || '300' }}
+          ADD_PERCENT_PRICE: ${{ secrets.ADD_PERCENT_PRICE || '0' }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ] || [ -z "$SESSION_STRING" ]; then
+            echo "Missing required secrets! Add API_ID, API_HASH, and SESSION_STRING in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          timeout 17400 python bot.py || true
