@@ -8,7 +8,11 @@ import unicodedata
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
-from telethon.errors import MediaCaptionTooLongError, UserAlreadyParticipantError
+from telethon.errors import (
+    MediaCaptionTooLongError,
+    MessageNotModifiedError,
+    UserAlreadyParticipantError,
+)
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import ChatInviteAlready, DocumentAttributeSticker, MessageMediaWebPage
@@ -190,18 +194,20 @@ async def resolve_channel(channel_ref: str):
 
 
 LATEST_COUNT = 10          # shuru me aur har check par latest kitne post dekhne hain
+SETTLE_SECONDS = 180       # aakhri edit ke itni der baad hi post hoga
 CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota hai
-STATE_TAG = "#BGMI_STATE_V2"  # Saved Messages me record; isse delete mat karna
+STATE_TAG = "#BGMI_STATE_V3"  # Saved Messages me record; isse delete mat karna
 
 
 async def post(files, caption):
-    """Media + caption bheje; caption limit se lamba ho to alag message me."""
+    """Media + caption bheje; caption wala message lautaye."""
     try:
-        await client.send_file(target_entity, files, caption=caption, parse_mode="html")
+        sent = await client.send_file(target_entity, files, caption=caption, parse_mode="html")
+        return sent[0] if isinstance(sent, list) else sent
     except MediaCaptionTooLongError:
         sent = await client.send_file(target_entity, files)
         first = sent[0] if isinstance(sent, list) else sent
-        await client.send_message(
+        return await client.send_message(
             target_entity, caption, reply_to=first, parse_mode="html", link_preview=False
         )
 
@@ -227,7 +233,7 @@ def group_posts(messages):
     for group in albums.values():
         if posts:
             prev = posts[-1]
-            close = (group[0].date - prev[-1].date).total_seconds() <= 120
+            close = (group[0].date - prev[-1].date).total_seconds() <= 300
             old, new = text_of(prev), text_of(group)
             prev_media = sum(has_media(m) for m in prev)
             group_media = sum(has_media(m) for m in group)
@@ -241,41 +247,40 @@ def group_posts(messages):
     return posts
 
 
-def still_arriving(group) -> bool:
-    """Bada album abhi aa raha ho to thoda ruko."""
-    count = sum(has_media(m) for m in group)
-    incomplete = count and (count % 10 == 0 or not text_of(group))
-    return bool(incomplete) and (datetime.now(timezone.utc) - group[-1].date).total_seconds() < 45
+def media_id(message) -> str:
+    if not has_media(message):
+        return ""
+    item = getattr(message.media, "photo", None) or getattr(message.media, "document", None)
+    return str(getattr(item, "id", ""))
+
+
+def still_editing(group) -> bool:
+    """Naya ya abhi-abhi edit hua post: dost ko poora karne do."""
+    times = [m.date for m in group]
+    # edit_hide = sirf reaction jaisa badlav, asli edit nahi
+    times += [m.edit_date for m in group if m.edit_date and not getattr(m, "edit_hide", False)]
+    return (datetime.now(timezone.utc) - max(times)).total_seconds() < SETTLE_SECONDS
 
 
 def prepare(group):
-    """Post se (files, caption, fingerprint) banao; bhejne layak kuch na ho to None."""
+    """(files, caption) lautaye. Sold ya adhoora (bina photo/price) post ho to None."""
     raw = text_of(group)
-    if is_skip_post(raw):
+    files = [m.media for m in group if media_id(m)]
+    if not files or is_skip_post(raw):
         return None
-
-    files = [m.media for m in group if has_media(m)]
-    caption = modify_caption(raw)
-    if not files and not caption:
+    if not PRICE.search(unicodedata.normalize("NFKC", raw)):
         return None
-
-    media_ids = []
-    for f in files:
-        item = getattr(f, "photo", None) or getattr(f, "document", None)
-        media_ids.append(str(getattr(item, "id", "")))
-    key = " ".join(raw.split()).lower() + "|" + ",".join(sorted(media_ids))
-    return files, caption, hashlib.md5(key.encode()).hexdigest()[:10]
+    return files, modify_caption(raw)
 
 
 async def load_state():
     async for m in client.iter_messages("me", search=STATE_TAG, limit=1):
         return m, json.loads(m.raw_text.split("\n", 1)[1])
-    return None, {"ids": [], "hashes": []}
+    return None, {"posts": {}}  # photo id -> [aapke channel ka msg id, caption hash, dost ka msg id]
 
 
 async def save_state(message, state):
-    state["ids"] = sorted(set(state["ids"]))[-300:]
-    state["hashes"] = state["hashes"][-150:]
+    state["posts"] = dict(sorted(state["posts"].items(), key=lambda item: item[1][2])[-60:])
     text = STATE_TAG + "\n" + json.dumps(state, separators=(",", ":"))
     if message is None:
         return await client.send_message("me", text, parse_mode=None)
@@ -285,31 +290,48 @@ async def save_state(message, state):
 
 
 async def sync(source_entity, record, state):
-    """Jo post abhi tak nahi gaye, unhe purane se naye order me bhejo."""
+    """Aapke channel me jo nahi hai wo bhejo; dost ne edit kiya ho to caption update karo."""
     groups = group_posts(await client.get_messages(source_entity, limit=300))
-    groups = [g for g in groups if prepare(g)]  # sirf ID wali posts gino
-    last_seen = max(state["ids"], default=0)
+    groups = [g for g in groups if prepare(g)]  # sirf poori ID wali posts
+    mine = await client.get_messages(target_entity, limit=500)  # asli record: aapka channel
+    my_ids = {m.id for m in mine}
+
+    last_seen = max((v[2] for v in state["posts"].values()), default=0)
     latest = groups[-LATEST_COUNT:]
     missed = [g for g in groups[:-LATEST_COUNT] if last_seen and g[0].id > last_seen]
 
     for group in missed + latest:
-        ids = [m.id for m in group]
-        if set(ids) & set(state["ids"]):
+        if still_editing(group):
             continue
-        if still_arriving(group):
-            break  # agle check me, order bana rahe
-        files, caption, fingerprint = prepare(group)
-        if fingerprint not in state["hashes"]:
-            if files:
-                await post(files if len(files) > 1 else files[0], caption)
-            else:
-                await client.send_message(
-                    target_entity, caption, parse_mode="html", link_preview=False
-                )
-            state["hashes"].append(fingerprint)
-            print(f"Post {ids[0]} bhej diya.", flush=True)
+        files, caption = prepare(group)
+        photos = [media_id(m) for m in group if media_id(m)]
+        signature = hashlib.md5(caption.encode()).hexdigest()[:10]
+        saved = next((state["posts"][p] for p in photos if p in state["posts"]), None)
+        target_id = saved[0] if saved and saved[0] in my_ids else None
+
+        if target_id is None:  # record nahi, to channel me wahi photo dhoondo
+            copies = [m for m in mine if media_id(m) in photos]
+            if copies:
+                target_id = min(copies, key=lambda m: (not m.raw_text, m.id)).id
+                saved = None
+
+        if target_id is None:
+            sent = await post(files if len(files) > 1 else files[0], caption)
+            target_id = sent.id
+            print(f"Post {group[0].id} bhej diya.", flush=True)
             await asyncio.sleep(3)  # Telegram flood limit se bacho
-        state["ids"].extend(ids)
+        elif not saved or saved[1] != signature:
+            try:
+                await client.edit_message(
+                    target_entity, target_id, caption, parse_mode="html", link_preview=False
+                )
+                print(f"Post {group[0].id} ka caption update kiya.", flush=True)
+            except MessageNotModifiedError:
+                pass
+            except MediaCaptionTooLongError:
+                print(f"Post {group[0].id}: caption update ke liye lamba hai.", flush=True)
+
+        state["posts"][photos[0]] = [target_id, signature, group[0].id]
         record = await save_state(record, state)
     return record
 
