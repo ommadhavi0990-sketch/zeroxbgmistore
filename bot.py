@@ -43,18 +43,25 @@ def is_sticker(message) -> bool:
     return False
 
 
+# (is price se kam, itna jodo). Isse upar ADD_FIXED_PRICE (300).
+PRICE_TIERS = ((201, 50), (500, 100), (1000, 150), (1500, 200))
+
+
 def update_price(match: re.Match) -> str:
-    prefix = match.group(1) or ""
-    raw_number = match.group(2).replace(",", "")
-    suffix = match.group(3) or ""
-    price = int(raw_number)
+    name = "num" if match.group("num") else "num2"
+    k = match.group("k" if name == "num" else "k2")
+    price = int(round(float(match.group(name).replace(",", "")) * (1000 if k else 1)))
 
     if ADD_PERCENT_PRICE > 0:
         new_price = int(round(price * (1 + ADD_PERCENT_PRICE / 100)))
     else:
-        new_price = price + ADD_FIXED_PRICE
+        extra = next((add for limit, add in PRICE_TIERS if price < limit), ADD_FIXED_PRICE)
+        new_price = price + extra
 
-    return f"{prefix}{new_price}{suffix}"
+    # sirf number (aur k) badlo, baaki text waisa hi
+    whole, offset = match.group(0), match.start()
+    end = match.end("k" if name == "num" else "k2") if k else match.end(name)
+    return whole[: match.start(name) - offset] + str(new_price) + whole[end - offset:]
 
 
 LINK_OR_HANDLE = re.compile(
@@ -65,11 +72,14 @@ FOOTER_LABEL = re.compile(
     r"(?i)^\W*(?:(?:my|our|join)\s+)?(?:proofs?|channel|main\s+channel|dm|contact|owner)\b"
     r"(?:\s+(?:channel|link|here|me|us|now|to\s+buy|for\s+buy))*\W*$"
 )
-# (?<![A-Za-z]) : "Cars 5" ko "Rs 5" na samjhe. Aakhri lookahead: "5.5k" ko na chhede.
+# "PRICE :- 1500", "Rs.150", "150rs", "1500/-", "5.5k" sab pakde; "Cars 5" aur "Win rate 60" nahi
 PRICE = re.compile(
-    r"(?i)((?<![A-Za-z])(?:(?:price|rate|amt|amount)\s*[:\-]?\s*₹?|₹|rs\.?\s*[:\-]?|inr\s*[:\-]?)\s*)"
-    r"(\d[\d,]*)(?![\d,]|\.\d|\s*k\b)(\s*/-)?"
+    r"(?i)(?:(?<![A-Za-z])(?:(?:price|amount|amt|demand|(?<!win )rate)(?![A-Za-z])[^A-Za-z0-9\n]{0,8}"
+    r"(?:(?:rs|inr)(?![A-Za-z])[^A-Za-z0-9\n]{0,4})?|(?:₹|rs(?![A-Za-z])|inr(?![A-Za-z]))[^A-Za-z0-9\n]{0,4})"
+    r"(?P<num>\d[\d,]*(?:\.\d+)?)(?P<k>\s*k\b)?(?![\d,]|\.\d|\s*%)"
+    r"|(?<![\w.,])(?P<num2>\d[\d,]*(?:\.\d+)?)(?P<k2>\s*k)?(?=\s*(?:₹|/-|rs\b|inr\b)))"
 )
+
 
 # A-Z, a-z, 0-9 ko bold sans (premium look) me badle
 BOLD = str.maketrans(
@@ -87,12 +97,16 @@ SKIP_POST = re.compile(
 )
 
 
+# Dost ke "CLICK HERE" wale lines (unke andar chhupa link hota hai)
+SOURCE_FOOTER = re.compile(r"(?i)click\s*here|account\s*hub|payment\s*proofs?\s*(?:channel\b|[:\-➜👉]|$)")
+
+
 def clean_lines(text: str) -> list:
     """Dost ke links, DM, channel wali lines aur purani decoration hata do."""
     lines = []
     for line in unicodedata.normalize("NFKC", text or "").splitlines():
         line = line.strip()
-        if FOOTER_LABEL.match(line):
+        if FOOTER_LABEL.match(line) or (SOURCE_FOOTER.search(line.translate(SMALL_CAPS)) and not PRICE.search(line)):
             continue
         if LINK_OR_HANDLE.search(line):
             if not PRICE.search(line):
@@ -112,13 +126,17 @@ def bold(text: str) -> str:
     return html.escape(text.translate(BOLD), quote=False)
 
 
+def url(ref: str) -> str:
+    return ref if ref.startswith("http") else "https://t.me/" + ref.lstrip("@")
+
+
 def footer() -> str:
-    proof = PROOF_CHANNEL if PROOF_CHANNEL.startswith(("@", "http")) else "@" + PROOF_CHANNEL
+    click = bold("CLICK HERE")
     return (
         "<blockquote>"
-        f"📢 {bold('OUR CHANNEL')}\n{MY_CHANNEL}\n\n"
-        f"✅ {bold('PAYMENT PROOFS')}\n{proof}\n\n"
-        f"📩 {bold('DM TO BUY')}\n{YOUR_DM}"
+        f'📢 {bold("ACCOUNT HUB")} ➜ <a href="{html.escape(url(MY_CHANNEL))}">{click}</a>\n'
+        f'✅ {bold("PAYMENT PROOFS")} ➜ <a href="{html.escape(url(PROOF_CHANNEL))}">{click}</a>\n'
+        f'📩 {bold("DM TO BUY")} ➜ {YOUR_DM}'
         "</blockquote>"
     )
 
