@@ -1,12 +1,15 @@
 import asyncio
 import hashlib
 import html
+import io
 import json
 import os
+import math
 import re
 import unicodedata
 from datetime import datetime, timezone
 from dotenv import load_dotenv
+from PIL import Image, ImageOps
 from telethon import TelegramClient, events
 from telethon.errors import (
     MediaCaptionTooLongError,
@@ -259,9 +262,44 @@ async def send_details(first_id, parts):
         await client.delete_messages(target_entity, [m.id for m in old[len(parts):]])
 
 
+def make_grid(blobs):
+    """Kai photos ko ek image me jodo; koi photo crop nahi hoti."""
+    cols = 1 if len(blobs) == 1 else math.ceil(math.sqrt(len(blobs)))
+    rows = math.ceil(len(blobs) / cols)
+    width, height = 2560 // cols, 1440 // cols
+    sheet = Image.new("RGB", (width * cols, height * rows), "black")
+    for i, blob in enumerate(blobs):
+        img = ImageOps.contain(Image.open(io.BytesIO(blob)).convert("RGB"), (width, height))
+        x = (i % cols) * width + (width - img.width) // 2
+        y = (i // cols) * height + (height - img.height) // 2
+        sheet.paste(img, (x, y))
+    out = io.BytesIO()
+    sheet.save(out, "JPEG", quality=92)
+    out.seek(0)
+    out.name = "grid.jpg"
+    return out
+
+
+async def fit_one_album(files):
+    """10 se zyada photos ko 10 me lao: shuru ki photos original, baaki grid me."""
+    if len(files) <= 10 or not all(getattr(f, "photo", None) for f in files):
+        return files
+    total = len(files)
+    grids = next((g for g in range(1, 10) if total - (10 - g) <= 4 * g), 9)
+    keep = 10 - grids  # original photo se bot post ko pehchanta hai
+    rest = [await client.download_media(f, file=bytes) for f in files[keep:]]
+    size, extra = divmod(len(rest), grids)
+    result, start = list(files[:keep]), 0
+    for i in range(grids):
+        end = start + size + (i < extra)
+        result.append(make_grid(rest[start:end]))
+        start = end
+    return result
+
+
 async def post(files, caption):
     """Ek hi caption, sabse neeche wale main album par. 10 se zyada photos ho to baaki upar bina caption."""
-    files = files if isinstance(files, list) else [files]
+    files = await fit_one_album(files if isinstance(files, list) else [files])
     start = len(files) % 10 or 10  # aisa baanto ki neeche wala album poora 10 ka rahe
     chunks = ([files[:start]] + [files[i : i + 10] for i in range(start, len(files), 10)])
     upper = []
