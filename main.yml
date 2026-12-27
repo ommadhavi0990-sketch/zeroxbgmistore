@@ -6,16 +6,16 @@ on:
   push:
     branches: [ main ]
   schedule:
-    - cron: '0 */5 * * *'
+    - cron: '17 * * * *'
 
 concurrency:
   group: bgmi-reposter-bot
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 355
 
     steps:
       - name: Checkout code
@@ -29,7 +29,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run bot (4h 50m cycle)
+      - name: Run bot (5h 50m cycle)
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -46,4 +46,4 @@ jobs:
             echo "Missing required secrets! Add API_ID, API_HASH, and SESSION_STRING in Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          timeout 17400 python -u bot.py || [ $? -eq 124 ]
+          timeout 21000 python -u bot.py || [ $? -eq 124 ]

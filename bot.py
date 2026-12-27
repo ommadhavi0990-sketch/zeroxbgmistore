@@ -1,8 +1,11 @@
 import asyncio
 import hashlib
+import html
 import json
 import os
 import re
+import unicodedata
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.errors import MediaCaptionTooLongError, UserAlreadyParticipantError
@@ -18,7 +21,7 @@ SOURCE_CHANNEL = os.getenv("SOURCE_CHANNEL", "https://t.me/+K87ncm34sHZjNDY1").s
 TARGET_CHANNEL = os.getenv("TARGET_CHANNEL", "https://t.me/+eHRE-gN9z9czNWNl").strip()
 YOUR_DM = os.getenv("YOUR_DM", "@ONExZEROXX").strip()
 MY_CHANNEL = os.getenv("MY_CHANNEL", "").strip() or TARGET_CHANNEL
-PROOF_CHANNEL = os.getenv("PROOF_CHANNEL", "").strip()
+PROOF_CHANNEL = os.getenv("PROOF_CHANNEL", "").strip() or "@PAYMENT_PROOFS_ZEROX"
 ADD_FIXED_PRICE = int(os.getenv("ADD_FIXED_PRICE", "300"))
 ADD_PERCENT_PRICE = float(os.getenv("ADD_PERCENT_PRICE", "0"))
 
@@ -74,41 +77,72 @@ BOLD = str.maketrans(
      for start, target, count in ((65, 0x1D5D4, 26), (97, 0x1D5EE, 26), (48, 0x1D7EC, 10))
      for i in range(count)}
 )
-LINE = "━━━━━━━━━━━━━━━━"
+SMALL_CAPS = str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ", "abcdefghijklmnoprstuvwyz")
+LINE = "━━━━━━━━━━━━━━━"
+
+# Ye wali posts (sold / payment proof) repost nahi hongi
+SKIP_POST = re.compile(
+    r"(?i)\bsold\b|\bpayment\s*(?:is\s*)?(?:verified|received|successful|done|confirmed)\b"
+    r"|\bdeal\s*(?:done|completed|successful)\b|\b(?:old|happy)\s+customer\b"
+)
 
 
-def footer() -> str:
-    parts = [LINE, f"📢 {'CHANNEL'.translate(BOLD)} ➜ {MY_CHANNEL}"]
-    if PROOF_CHANNEL:
-        parts.append(f"✅ {'PROOFS'.translate(BOLD)} ➜ {PROOF_CHANNEL}")
-    parts.append(f"📩 {'DM TO BUY'.translate(BOLD)} ➜ {YOUR_DM}")
-    parts.append(LINE)
-    return "\n".join(parts)
-
-
-def modify_caption(text: str) -> str:
-    if not text or not text.strip():
-        return ""
-
-    body = []
-    for line in text.splitlines():
-        if FOOTER_LABEL.match(line.strip()):
+def clean_lines(text: str) -> list:
+    """Dost ke links, DM, channel wali lines aur purani decoration hata do."""
+    lines = []
+    for line in unicodedata.normalize("NFKC", text or "").splitlines():
+        line = line.strip()
+        if FOOTER_LABEL.match(line):
             continue
         if LINK_OR_HANDLE.search(line):
-            # Dost ke link/DM wali line hatao, par price ho to price bacha lo
             if not PRICE.search(line):
                 continue
             line = LINK_OR_HANDLE.sub("", line)
-        line = PRICE.sub(update_price, line).translate(BOLD)
-        if line.strip() or (body and body[-1].strip()):
-            body.append(line.rstrip())
+        if any(c.isalnum() for c in line):
+            lines.append(line.lstrip(" *_-•|=~▪▸➤➜👉").rstrip(" *_•|=~▪▸➤➜👉"))
+    return lines
 
-    body_text = "\n".join(body).strip()
-    if not body_text:
-        return footer()
 
-    header = f"👑 {'ZERO X BGMI STORE'.translate(BOLD)} 👑"
-    return f"{header}\n{LINE}\n{body_text}\n\n{footer()}"
+def is_skip_post(text: str) -> bool:
+    plain = " ".join(clean_lines(text)).lower().translate(SMALL_CAPS)
+    return bool(SKIP_POST.search(plain))
+
+
+def bold(text: str) -> str:
+    return html.escape(text.translate(BOLD), quote=False)
+
+
+def footer() -> str:
+    proof = PROOF_CHANNEL if PROOF_CHANNEL.startswith(("@", "http")) else "@" + PROOF_CHANNEL
+    return (
+        "<blockquote>"
+        f"📢 {bold('OUR CHANNEL')}\n{MY_CHANNEL}\n\n"
+        f"✅ {bold('PAYMENT PROOFS')}\n{proof}\n\n"
+        f"📩 {bold('DM TO BUY')}\n{YOUR_DM}"
+        "</blockquote>"
+    )
+
+
+def modify_caption(text: str) -> str:
+    lines = clean_lines(text)
+    if not lines:
+        return ""
+
+    details, prices = [], []
+    for line in lines:
+        if PRICE.search(line):
+            prices.append(f"💰 {bold(PRICE.sub(update_price, line))}")
+        else:
+            # emoji se shuru line me extra bullet nahi
+            details.append(("◆ " if line[0].isalnum() else "") + bold(line))
+
+    parts = [f"👑 <b>{bold('ZERO X BGMI STORE')}</b> 👑", LINE]
+    if details:
+        parts.append("<blockquote>" + "\n".join(details) + "</blockquote>")
+    if prices:
+        parts.append("\n".join(prices))
+    parts += [LINE, footer()]
+    return "\n".join(parts)
 
 
 target_entity = None
@@ -139,41 +173,73 @@ async def resolve_channel(channel_ref: str):
 
 LATEST_COUNT = 10          # shuru me aur har check par latest kitne post dekhne hain
 CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota hai
-STATE_TAG = "#BGMI_STATE"  # Saved Messages me record; isse delete mat karna
+STATE_TAG = "#BGMI_STATE_V2"  # Saved Messages me record; isse delete mat karna
 
 
 async def post(files, caption):
     """Media + caption bheje; caption limit se lamba ho to alag message me."""
     try:
-        await client.send_file(target_entity, files, caption=caption, parse_mode=None)
+        await client.send_file(target_entity, files, caption=caption, parse_mode="html")
     except MediaCaptionTooLongError:
         sent = await client.send_file(target_entity, files)
         first = sent[0] if isinstance(sent, list) else sent
         await client.send_message(
-            target_entity, caption, reply_to=first, parse_mode=None, link_preview=False
+            target_entity, caption, reply_to=first, parse_mode="html", link_preview=False
         )
 
 
+def has_media(message) -> bool:
+    return bool(message.media) and not isinstance(message.media, MessageMediaWebPage)
+
+
+def text_of(group) -> str:
+    """Post ka text; same caption do baar ho to ek hi baar."""
+    return "\n".join(dict.fromkeys(m.raw_text for m in group if m.raw_text))
+
+
 def group_posts(messages):
-    """Album ki saari photos ko ek post banao. Order: purana -> naya."""
-    groups = {}
+    """Albums banao, phir Telegram ke 10+ photo wale tukdo ko ek post me jodo."""
+    albums = {}
     for m in sorted(messages, key=lambda m: m.id):
         if getattr(m, "action", None) or is_sticker(m):
             continue
-        groups.setdefault(m.grouped_id or f"single-{m.id}", []).append(m)
-    return list(groups.values())
+        albums.setdefault(m.grouped_id or f"single-{m.id}", []).append(m)
+
+    posts = []
+    for group in albums.values():
+        if posts:
+            prev = posts[-1]
+            close = (group[0].date - prev[-1].date).total_seconds() <= 120
+            old, new = text_of(prev), text_of(group)
+            prev_media = sum(has_media(m) for m in prev)
+            group_media = sum(has_media(m) for m in group)
+            split_album = (prev_media and group_media and prev_media % 10 == 0
+                           and (not old or not new or old == new))
+            late_caption = prev_media and not old and new and not group_media
+            if close and (split_album or late_caption):
+                posts[-1] = prev + group
+                continue
+        posts.append(group)
+    return posts
+
+
+def still_arriving(group) -> bool:
+    """Bada album abhi aa raha ho to thoda ruko."""
+    count = sum(has_media(m) for m in group)
+    incomplete = count and (count % 10 == 0 or not text_of(group))
+    return bool(incomplete) and (datetime.now(timezone.utc) - group[-1].date).total_seconds() < 45
 
 
 def prepare(group):
     """Post se (files, caption, fingerprint) banao; bhejne layak kuch na ho to None."""
-    files = [m.media for m in group if m.media and not isinstance(m.media, MessageMediaWebPage)]
-    raw = "\n".join(m.raw_text for m in group if m.raw_text)
-    caption = modify_caption(raw)
+    raw = text_of(group)
+    if is_skip_post(raw):
+        return None
 
-    if files:
-        caption = caption or footer()  # links har post par aayein
-    elif not caption or caption == footer():
-        return None  # khali ya sirf promo link wala message
+    files = [m.media for m in group if has_media(m)]
+    caption = modify_caption(raw)
+    if not files and not caption:
+        return None
 
     media_ids = []
     for f in files:
@@ -190,7 +256,7 @@ async def load_state():
 
 
 async def save_state(message, state):
-    state["ids"] = sorted(set(state["ids"]))[-150:]
+    state["ids"] = sorted(set(state["ids"]))[-300:]
     state["hashes"] = state["hashes"][-150:]
     text = STATE_TAG + "\n" + json.dumps(state, separators=(",", ":"))
     if message is None:
@@ -202,7 +268,8 @@ async def save_state(message, state):
 
 async def sync(source_entity, record, state):
     """Jo post abhi tak nahi gaye, unhe purane se naye order me bhejo."""
-    groups = group_posts(await client.get_messages(source_entity, limit=100))
+    groups = group_posts(await client.get_messages(source_entity, limit=300))
+    groups = [g for g in groups if prepare(g)]  # sirf ID wali posts gino
     last_seen = max(state["ids"], default=0)
     latest = groups[-LATEST_COUNT:]
     missed = [g for g in groups[:-LATEST_COUNT] if last_seen and g[0].id > last_seen]
@@ -211,19 +278,19 @@ async def sync(source_entity, record, state):
         ids = [m.id for m in group]
         if set(ids) & set(state["ids"]):
             continue
-        ready = prepare(group)
-        if ready:
-            files, caption, fingerprint = ready
-            if fingerprint not in state["hashes"]:
-                if files:
-                    await post(files if len(files) > 1 else files[0], caption)
-                else:
-                    await client.send_message(
-                        target_entity, caption, parse_mode=None, link_preview=False
-                    )
-                state["hashes"].append(fingerprint)
-                print(f"Post {ids[0]} bhej diya.", flush=True)
-                await asyncio.sleep(3)  # Telegram flood limit se bacho
+        if still_arriving(group):
+            break  # agle check me, order bana rahe
+        files, caption, fingerprint = prepare(group)
+        if fingerprint not in state["hashes"]:
+            if files:
+                await post(files if len(files) > 1 else files[0], caption)
+            else:
+                await client.send_message(
+                    target_entity, caption, parse_mode="html", link_preview=False
+                )
+            state["hashes"].append(fingerprint)
+            print(f"Post {ids[0]} bhej diya.", flush=True)
+            await asyncio.sleep(3)  # Telegram flood limit se bacho
         state["ids"].extend(ids)
         record = await save_state(record, state)
     return record
