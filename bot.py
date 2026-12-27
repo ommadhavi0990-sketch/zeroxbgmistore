@@ -213,17 +213,37 @@ CHECK_EVERY = 30           # seconds; naya post aate hi turant bhi check hota ha
 STATE_TAG = "#BGMI_STATE_V3"  # Saved Messages me record; isse delete mat karna
 
 
+def caption_options(caption):
+    """Poora caption, phir bina bold, phir kam detail lines. Price aur footer hamesha rahte hain."""
+    yield caption
+    plain = unicodedata.normalize("NFKC", caption)
+    yield plain
+    block = re.search(r"<blockquote>(.*?)</blockquote>", plain, re.S)
+    if block and "href=" not in block.group(1):
+        lines = block.group(1).split("\n")
+        while lines:
+            lines.pop()
+            body = "<blockquote>" + "\n".join(lines) + "</blockquote>" if lines else ""
+            yield plain[: block.start()] + body + plain[block.end():]
+
+
 async def post(files, caption):
-    """Media + caption bheje; caption wala message lautaye."""
-    try:
-        sent = await client.send_file(target_entity, files, caption=caption, parse_mode="html")
-        return sent[0] if isinstance(sent, list) else sent
-    except MediaCaptionTooLongError:
-        sent = await client.send_file(target_entity, files)
-        first = sent[0] if isinstance(sent, list) else sent
-        return await client.send_message(
-            target_entity, caption, reply_to=first, parse_mode="html", link_preview=False
-        )
+    """Media hamesha caption ke saath bheje; bina caption ke kabhi nahi."""
+    count = len(files) if isinstance(files, list) else 1
+    for text in caption_options(caption):
+        if count > 10:  # Telegram ek album me 10 hi leta hai; har album par caption
+            captions = [""] * count
+            captions[0] = text
+            for i in range(10, count, 10):
+                captions[i] = f"👑 ZERO X BGMI STORE (more photos {i // 10 + 1})"
+        else:
+            captions = text
+        try:
+            sent = await client.send_file(target_entity, files, caption=captions, parse_mode="html")
+            return sent[0] if isinstance(sent, list) else sent
+        except MediaCaptionTooLongError:
+            continue
+    raise ValueError("Caption bahut lamba hai, post nahi bheji")
 
 
 def has_media(message) -> bool:
@@ -371,20 +391,26 @@ async def sync(source_entity, record, state):
                 saved = None
 
         if target_id is None:
-            sent = await post(files if len(files) > 1 else files[0], caption)
+            try:
+                sent = await post(files if len(files) > 1 else files[0], caption)
+            except ValueError as error:
+                print(f"Post {group[0].id}: {error}", flush=True)
+                continue
             target_id = sent.id
             print(f"Post {group[0].id} bhej diya.", flush=True)
             await asyncio.sleep(3)  # Telegram flood limit se bacho
         elif not saved or saved[1] != signature:
-            try:
-                await client.edit_message(
-                    target_entity, target_id, caption, parse_mode="html", link_preview=False
-                )
-                print(f"Post {group[0].id} ka caption update kiya.", flush=True)
-            except MessageNotModifiedError:
-                pass
-            except MediaCaptionTooLongError:
-                print(f"Post {group[0].id}: caption update ke liye lamba hai.", flush=True)
+            for text in caption_options(caption):
+                try:
+                    await client.edit_message(
+                        target_entity, target_id, text, parse_mode="html", link_preview=False
+                    )
+                    print(f"Post {group[0].id} ka caption update kiya.", flush=True)
+                except MessageNotModifiedError:
+                    pass
+                except MediaCaptionTooLongError:
+                    continue
+                break
 
         state["posts"][photos[0]] = [target_id, signature, group[0].id]
         record = await save_state(record, state)
@@ -416,7 +442,11 @@ async def send_old(source_entity, record, state):
         if still_editing(group):
             continue
         files, caption = prepare(group)
-        await post(files if len(files) > 1 else files[0], caption)
+        try:
+            await post(files if len(files) > 1 else files[0], caption)
+        except ValueError as error:
+            print(f"Post {group[0].id}: {error}", flush=True)
+            continue
         state.setdefault("done", []).append(group[0].id)
         state["last_old"] = int(now)
         print(f"Purani post {group[0].id} bhej di.", flush=True)
