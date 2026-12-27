@@ -96,8 +96,14 @@ LINE = "━━━━━━━━━━━━━━━"
 
 # Ye wali posts (sold / payment proof) repost nahi hongi
 SKIP_POST = re.compile(
-    r"(?i)\bsold\b|\bpayment\s*(?:is\s*)?(?:verified|received|successful|done|confirmed)\b"
-    r"|\bdeal\s*(?:done|completed|successful)\b|\b(?:old|happy)\s+customer\b"
+    r"(?i)(?<![a-z])s[ ._*-]*o[ ._*-]*l[ ._*-]*d(?:[ ._*-]*out)?(?![a-z])"
+    r"|\bpayment\s*(?:proof|is\s*)?\s*(?:verified|received|successful|success|done|confirmed|completed)\b"
+    r"|\bpayment\s*(?:proof|screenshot)\b|\b(?:received|recieved|delivered|booked|utr)\b"
+    r"|\btransaction\b|\bupi\s*id\b|\bamount\s*paid\b|\bpaid\s*by\b"
+    r"|\bdeal\s*(?:is\s*)?(?:done|completed|complete|successful|closed)\b"
+    r"|\b(?:old|new|happy|trusted|repeat)\s+(?:customer|buyer|client)\b"
+    r"|\b(?:purchased|bought)\s+(?:by|from)\b"
+    r"|\bthank(?:s|\s*you)\s+(?:\w+\s+)?for\s+(?:the\s+|your\s+)?(?:purchas\w*|buying|trust\w*|deal)\b"
 )
 
 
@@ -122,8 +128,14 @@ def clean_lines(text: str) -> list:
 
 
 def is_skip_post(text: str) -> bool:
-    plain = " ".join(clean_lines(text)).lower().translate(SMALL_CAPS)
-    return bool(SKIP_POST.search(plain))
+    """Sold / payment proof check. @username wali line bhi padhi jati hai, sirf footer chhodte hain."""
+    kept = []
+    for line in unicodedata.normalize("NFKC", text or "").splitlines():
+        line = re.sub(r"[\u200b-\u200f\u2060\ufe0f]", "", line).strip().lower().translate(SMALL_CAPS)
+        if FOOTER_LABEL.match(line) or (SOURCE_FOOTER.search(line) and not PRICE.search(line)):
+            continue
+        kept.append(LINK_OR_HANDLE.sub("", line))
+    return bool(SKIP_POST.search(" ".join(kept)))
 
 
 def bold(text: str) -> str:
@@ -271,6 +283,27 @@ ACCOUNT_WORDS = re.compile(
 )
 
 
+# Post tabhi jayegi jab caption me account/ID ki koi baat ho (sirf price kaafi nahi)
+ID_WORDS = re.compile(
+    ACCOUNT_WORDS.pattern + r"|\b(?:suits?|guns?|emotes?|cars?|bikes?|crates?|m416|akm|awm|uzi|"
+    r"rp|ace|crown|login|linked|twitter|facebook|"
+    r"id\s*(?:available|for\s*sale|price|sell(?:ing)?))\b"
+)
+
+
+def is_id_post(raw: str) -> bool:
+    plain = " ".join(clean_lines(raw)).lower().translate(SMALL_CAPS)
+    return bool(ID_WORDS.search(plain))
+
+
+def sold_info(groups):
+    """SOLD reply/post se judi message IDs aur photos."""
+    sold = [g for g in groups if is_skip_post(text_of(g))]
+    ids = {getattr(m, "reply_to_msg_id", None) for g in sold for m in g} - {None}
+    photos = {media_id(m) for g in sold for m in g} - {""}
+    return ids, photos
+
+
 def is_uc_sale(raw: str) -> bool:
     """Sirf UC bechne wali post (ID nahi)."""
     plain = " ".join(clean_lines(raw)).lower().translate(SMALL_CAPS)
@@ -278,12 +311,12 @@ def is_uc_sale(raw: str) -> bool:
 
 
 def prepare(group):
-    """(files, caption) lautaye. Sold ya adhoora (bina photo/price) post ho to None."""
+    """(files, caption) lautaye. Sold, proof ya adhoora (bina photo/price) post ho to None."""
     raw = text_of(group)
     files = [m.media for m in group if media_id(m)]
     if not files or is_skip_post(raw) or is_uc_sale(raw):
         return None
-    if not PRICE.search(unicodedata.normalize("NFKC", raw)):
+    if not PRICE.search(unicodedata.normalize("NFKC", raw)) or not is_id_post(raw):
         return None
     return files, modify_caption(raw)
 
@@ -308,7 +341,13 @@ async def save_state(message, state):
 async def sync(source_entity, record, state):
     """Aapke channel me jo nahi hai wo bhejo; dost ne edit kiya ho to caption update karo."""
     groups = group_posts(await client.get_messages(source_entity, limit=300))
-    groups = [g for g in groups if prepare(g)]  # sirf poori ID wali posts
+    sold_ids, sold_photos = sold_info(groups)
+    groups = [  # sirf poori ID wali posts, jo sold nahi hui
+        g for g in groups
+        if prepare(g)
+        and not {m.id for m in g} & sold_ids
+        and not {media_id(m) for m in g} & sold_photos
+    ]
     mine = await client.get_messages(target_entity, limit=500)  # asli record: aapka channel
     my_ids = {m.id for m in mine}
 
@@ -362,9 +401,7 @@ async def send_old(source_entity, record, state):
     groups = group_posts(history)
 
     # SOLD reply ya SOLD post me wahi photo ho to wo ID mat bhejo
-    sold = [g for g in groups if is_skip_post(text_of(g))]
-    sold_ids = {getattr(m, "reply_to_msg_id", None) for g in sold for m in g}
-    sold_photos = {media_id(m) for g in sold for m in g} - {""}
+    sold_ids, sold_photos = sold_info(groups)
 
     mine = await client.get_messages(target_entity, limit=HISTORY_LIMIT)
     my_photos = {media_id(m) for m in mine} - {""}
