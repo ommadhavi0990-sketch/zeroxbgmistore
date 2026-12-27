@@ -214,23 +214,34 @@ STATE_TAG = "#BGMI_STATE_V3"  # Saved Messages me record; isse delete mat karna
 
 
 def caption_options(caption):
-    """Poora caption, phir bina bold, phir kam detail lines. Price aur footer hamesha rahte hain."""
-    yield caption
+    """Poora caption (bold, phir bina bold). Dono lambe hon to chhota caption; poora text reply me jata hai."""
+    yield caption, False
     plain = unicodedata.normalize("NFKC", caption)
-    yield plain
+    yield plain, False
+    note = "👇 Poori details neeche reply me"
     block = re.search(r"<blockquote>(.*?)</blockquote>", plain, re.S)
     if block and "href=" not in block.group(1):
-        lines = block.group(1).split("\n")
-        while lines:
-            lines.pop()
-            body = "<blockquote>" + "\n".join(lines) + "</blockquote>" if lines else ""
-            yield plain[: block.start()] + body + plain[block.end():]
+        yield plain[: block.start()] + note + plain[block.end():], True
+    yield f"👑 <b>ZERO X BGMI STORE</b> 👑\n{note}\n{footer()}", True
+
+
+async def send_details(first_id, caption):
+    """Poora caption usi post ke reply me; pehle se ho to update."""
+    text = unicodedata.normalize("NFKC", caption)
+    for m in await client.get_messages(target_entity, limit=50, min_id=first_id):
+        if m.reply_to_msg_id == first_id and not m.media:
+            try:
+                await client.edit_message(target_entity, m.id, text, parse_mode="html", link_preview=False)
+            except MessageNotModifiedError:
+                pass
+            return
+    await client.send_message(target_entity, text, reply_to=first_id, parse_mode="html", link_preview=False)
 
 
 async def post(files, caption):
     """Media hamesha caption ke saath bheje; bina caption ke kabhi nahi."""
     count = len(files) if isinstance(files, list) else 1
-    for text in caption_options(caption):
+    for text, needs_details in caption_options(caption):
         if count > 10:  # Telegram ek album me 10 hi leta hai; har album par caption
             captions = [""] * count
             captions[0] = text
@@ -240,9 +251,12 @@ async def post(files, caption):
             captions = text
         try:
             sent = await client.send_file(target_entity, files, caption=captions, parse_mode="html")
-            return sent[0] if isinstance(sent, list) else sent
         except MediaCaptionTooLongError:
             continue
+        first = sent[0] if isinstance(sent, list) else sent
+        if needs_details:
+            await send_details(first.id, caption)
+        return first
     raise ValueError("Caption bahut lamba hai, post nahi bheji")
 
 
@@ -400,7 +414,7 @@ async def sync(source_entity, record, state):
             print(f"Post {group[0].id} bhej diya.", flush=True)
             await asyncio.sleep(3)  # Telegram flood limit se bacho
         elif not saved or saved[1] != signature:
-            for text in caption_options(caption):
+            for text, needs_details in caption_options(caption):
                 try:
                     await client.edit_message(
                         target_entity, target_id, text, parse_mode="html", link_preview=False
@@ -410,6 +424,8 @@ async def sync(source_entity, record, state):
                     pass
                 except MediaCaptionTooLongError:
                     continue
+                if needs_details:
+                    await send_details(target_id, caption)
                 break
 
         state["posts"][photos[0]] = [target_id, signature, group[0].id]
