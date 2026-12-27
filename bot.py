@@ -260,22 +260,32 @@ async def send_details(first_id, parts):
 
 
 async def post(files, caption):
-    """Media hamesha caption ke saath bheje; bina caption ke kabhi nahi."""
-    count = len(files) if isinstance(files, list) else 1
-    for text, needs_details in caption_options(caption):
-        # Telegram ek album me 10 hi photo leta hai; har album par poora caption
-        captions = text
-        if count > 10:
-            captions = [text if i % 10 == 0 else "" for i in range(count)]
-        try:
-            sent = await client.send_file(target_entity, files, caption=captions, parse_mode="html")
-        except MediaCaptionTooLongError:
-            continue
-        first = sent[0] if isinstance(sent, list) else sent
-        if needs_details:
-            await send_details(first.id, detail_parts(caption))
-        return first
-    raise ValueError("Caption bahut lamba hai, post nahi bheji")
+    """Ek hi caption, sabse neeche wale main album par. 10 se zyada photos ho to baaki upar bina caption."""
+    files = files if isinstance(files, list) else [files]
+    start = len(files) % 10 or 10  # aisa baanto ki neeche wala album poora 10 ka rahe
+    chunks = ([files[:start]] + [files[i : i + 10] for i in range(start, len(files), 10)])
+    upper = []
+    try:
+        for chunk in chunks[:-1]:
+            sent = await client.send_file(target_entity, chunk)
+            upper += sent if isinstance(sent, list) else [sent]
+        main = chunks[-1] if len(chunks[-1]) > 1 else chunks[-1][0]
+        for text, needs_details in caption_options(caption):
+            try:
+                sent = await client.send_file(target_entity, main, caption=text, parse_mode="html")
+                break
+            except MediaCaptionTooLongError:
+                continue
+        else:
+            raise ValueError("Caption bahut lamba hai, post nahi bheji")
+    except Exception:  # adhoori post mat chhodo
+        if upper:
+            await client.delete_messages(target_entity, [m.id for m in upper])
+        raise
+    first = sent[0] if isinstance(sent, list) else sent
+    if needs_details:
+        await send_details(first.id, detail_parts(caption))
+    return first
 
 
 def has_media(message) -> bool:
@@ -391,23 +401,36 @@ async def save_state(message, state):
 
 
 async def repair_parts(mine):
-    """Purani "(more photos N)" wali posts par pehle album ka poora caption lagao."""
-    broken = "(more photos "
+    """Jin posts me har album par caption chala gaya: sirf neeche wale par rakho."""
     by_id = {m.id: m for m in mine}
-    for m in sorted(mine, key=lambda m: m.id):
-        if broken not in (m.raw_text or ""):
+
+    def extra(m):
+        return "(more photos " in (m.raw_text or "")
+
+    changed, seen = False, set()
+    for head in sorted(mine, key=lambda m: m.id):
+        if head.id in seen or not head.media or not head.raw_text or extra(head):
             continue
-        head = next(
-            (by_id[i] for i in range(m.id - 1, m.id - 41, -1)
-             if i in by_id and by_id[i].media and by_id[i].raw_text and broken not in by_id[i].raw_text),
-            None,
-        )
-        if head:
-            await client.edit_message(
-                target_entity, m.id, head.raw_text, formatting_entities=head.entities, link_preview=False
-            )
-            print(f"Message {m.id} par poora caption lagaya.", flush=True)
+        parts = [head]
+        while True:  # agla album theek 10 message baad, same ya "more photos" caption
+            last = parts[-1].id
+            m = by_id.get(last + 10)
+            full = all(i in by_id and by_id[i].media for i in range(last, last + 10))
+            if not (m and full and m.media and (extra(m) or m.raw_text == head.raw_text)):
+                break
+            parts.append(m)
+        if len(parts) == 1:
+            continue
+        seen.update(m.id for m in parts)
+        await client.edit_message(
+            target_entity, parts[-1].id, head.raw_text, formatting_entities=head.entities, link_preview=False
+        ) if parts[-1].raw_text != head.raw_text else None
+        for m in parts[:-1]:
+            await client.edit_message(target_entity, m.id, "")
             await asyncio.sleep(3)
+        changed = True
+        print(f"Post {head.id}: caption sirf neeche wale album par rakha.", flush=True)
+    return changed
 
 
 async def sync(source_entity, record, state):
@@ -421,8 +444,9 @@ async def sync(source_entity, record, state):
         and not {media_id(m) for m in g} & sold_photos
     ]
     mine = await client.get_messages(target_entity, limit=500)  # asli record: aapka channel
-    my_ids = {m.id for m in mine}
-    await repair_parts(mine)
+    if await repair_parts(mine):
+        mine = await client.get_messages(target_entity, limit=500)
+    my_ids = {m.id for m in mine if m.raw_text}  # caption wala message
 
     last_seen = max((v[2] for v in state["posts"].values()), default=0)
     latest = groups[-LATEST_COUNT:]
@@ -453,21 +477,11 @@ async def sync(source_entity, record, state):
             print(f"Post {group[0].id} bhej diya.", flush=True)
             await asyncio.sleep(3)  # Telegram flood limit se bacho
         elif not saved or saved[1] != signature:
-            head = next((m for m in mine if m.id == target_id), None)
-            others = [
-                m.id for m in mine
-                if head and head.raw_text and media_id(m) and m.raw_text == head.raw_text
-                and 0 < m.id - target_id < len(files)
-            ]
             for text, needs_details in caption_options(caption):
                 try:
-                    for message_id in [target_id] + others:
-                        try:
-                            await client.edit_message(
-                                target_entity, message_id, text, parse_mode="html", link_preview=False
-                            )
-                        except MessageNotModifiedError:
-                            pass
+                    await client.edit_message(
+                        target_entity, target_id, text, parse_mode="html", link_preview=False
+                    )
                     print(f"Post {group[0].id} ka caption update kiya.", flush=True)
                 except MessageNotModifiedError:
                     pass
